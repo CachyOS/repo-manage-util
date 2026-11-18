@@ -158,19 +158,35 @@ fn get_pkgs_map(pkg_list: &[String]) -> PackageMap {
 // &filename[first_pos..last_pos]
 // }
 
+/// Splits `<pkgname>-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst` into
+/// `(pkgname, "<pkgver>-<pkgrel>")`, or `None` if it does not have that shape.
+#[must_use]
+pub fn split_pkg_filename(filename: &str) -> Option<(&str, &str)> {
+    let mut dashes = filename.match_indices('-').map(|(pos, _)| pos);
+    let arch_sep = dashes.next_back()?;
+    let rel_sep = dashes.next_back()?;
+    let name_sep = dashes.next_back()?;
+
+    let name = &filename[..name_sep];
+    let ver = &filename[name_sep + 1..rel_sep];
+    let rel = &filename[rel_sep + 1..arch_sep];
+    let arch = &filename[arch_sep + 1..];
+    let has_empty_part = [name, ver, rel].iter().any(|part| part.is_empty());
+    if has_empty_part || arch.is_empty() || arch.starts_with('.') {
+        return None;
+    }
+
+    Some((name, &filename[name_sep + 1..arch_sep]))
+}
+
 #[must_use]
 pub fn get_pkgname_from_filename(filename: &str) -> &str {
-    let last_pos = filename.match_indices('-').nth_back(2).unwrap().0;
-    &filename[..last_pos]
+    split_pkg_filename(filename).expect("invalid package filename").0
 }
 
 #[must_use]
 pub fn get_pkgver_from_filename(filename: &str) -> &str {
-    let mut rng = filename.match_indices('-');
-    let last_pos = rng.nth_back(0).unwrap().0;
-    let first_pos = rng.nth_back(1).unwrap().0 + 1;
-
-    &filename[first_pos..last_pos]
+    split_pkg_filename(filename).expect("invalid package filename").1
 }
 
 #[must_use]
@@ -227,6 +243,25 @@ pub fn exclude_existing_pkgs(repo_db_path: &str, pkg_list: &[String]) -> Vec<Str
 mod tests {
     use crate::pkg_utils::*;
     use std::fs;
+
+    #[test]
+    fn split_pkg_filename_valid_and_malformed() {
+        assert_eq!(
+            split_pkg_filename("lib32-foo-bar-1:2.0-3-x86_64.pkg.tar.zst"),
+            Some(("lib32-foo-bar", "1:2.0-3"))
+        );
+        assert_eq!(split_pkg_filename("foo-1-1-any.pkg.tar.zst"), Some(("foo", "1-1")));
+        for bad in [
+            "foo.pkg.tar.zst",
+            "foo-1-any.pkg.tar.zst",
+            "foo--1-any.pkg.tar.zst",
+            "-1-1-any.pkg.tar.zst",
+            "foo-1--any.pkg.tar.zst",
+            "foo-1-1-.pkg.tar.zst",
+        ] {
+            assert_eq!(split_pkg_filename(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn test_pkgver_from_filename() {

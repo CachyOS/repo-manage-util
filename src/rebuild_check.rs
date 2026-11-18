@@ -1,15 +1,16 @@
 use crate::pkg_utils;
 
 use std::collections::HashSet;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
 use alpm::Alpm;
 use anyhow::{Context, Result};
+use rayon::iter::Either;
 use rayon::prelude::*;
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct BrokenPackage {
     pub name: String,
     pub version: String,
@@ -86,8 +87,10 @@ fn analyze_package(pkg_path: &Path) -> Result<PackageAnalysis> {
         .file_name()
         .and_then(|f| f.to_str())
         .with_context(|| format!("Invalid package path: {}", pkg_path.display()))?;
-    let name = pkg_utils::get_pkgname_from_filename(filename).to_string();
-    let version = pkg_utils::get_pkgver_from_filename(filename).to_string();
+    let (name, version) = pkg_utils::split_pkg_filename(filename)
+        .with_context(|| format!("Invalid package filename: {filename}"))?;
+    let (name, version) = (name.to_string(), version.to_string());
+    let read_err = || format!("Failed to read {}", pkg_path.display());
 
     let file =
         File::open(pkg_path).with_context(|| format!("Failed to open {}", pkg_path.display()))?;
@@ -98,11 +101,10 @@ fn analyze_package(pkg_path: &Path) -> Result<PackageAnalysis> {
     let mut provides = Vec::new();
     let mut needs = HashSet::new();
 
-    for entry_result in archive.entries()? {
-        let mut entry = match entry_result {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
+    for entry_result in archive.entries().with_context(read_err)? {
+        // A broken archive must not pass as "no ELF files": its sonames would
+        // be missing from the available set and the package never checked.
+        let mut entry = entry_result.with_context(read_err)?;
 
         if entry.header().entry_type() != tar::EntryType::Regular {
             continue;
@@ -168,50 +170,69 @@ pub fn check_broken_packages(
     repo_dir: &Path,
     pacman_conf: Option<&Path>,
 ) -> Result<Vec<BrokenPackage>> {
-    let arch_sofiles = get_arch_repo_sofiles(pacman_conf)?;
-    check_broken_packages_with(repo_dir, arch_sofiles)
+    // The .files sync is network-bound and the analysis CPU-bound; overlap them.
+    let (arch_sofiles, analyses) =
+        rayon::join(|| get_arch_repo_sofiles(pacman_conf), || analyze_packages(repo_dir));
+    let analyses = analyses?;
+    Ok(find_broken_with_provides(analyses, arch_sofiles?))
 }
 
-fn check_broken_packages_with(
-    repo_dir: &Path,
-    external_sofiles: HashSet<String>,
-) -> Result<Vec<BrokenPackage>> {
-    let pkg_paths = pkg_utils::find_packages_in_dir(repo_dir)?;
+fn analyze_packages(repo_dir: &Path) -> Result<Vec<PackageAnalysis>> {
+    // read_dir instead of pkg_utils::find_packages_in_dir: the path is used
+    // literally (no glob metacharacters) and non-UTF-8 names are not skipped.
+    let read_dir_err = || format!("Failed to read repository directory {}", repo_dir.display());
+    let mut pkg_paths = Vec::new();
+    for entry in fs::read_dir(repo_dir).with_context(read_dir_err)? {
+        let path = entry.with_context(read_dir_err)?.path();
+        if path.file_name().is_some_and(|name| name.as_encoded_bytes().ends_with(b".pkg.tar.zst")) {
+            pkg_paths.push(path);
+        }
+    }
 
     let total = pkg_paths.len();
     tracing::info!("Analyzing {total} packages in {}", repo_dir.display());
 
-    let analyses: Vec<PackageAnalysis> = pkg_paths
-        .par_iter()
-        .filter_map(|pkg_path_str| {
-            let pkg_path = Path::new(pkg_path_str);
-            tracing::debug!("Analyzing {pkg_path_str}");
-
-            match analyze_package(pkg_path) {
-                Ok(analysis) => Some(analysis),
-                Err(e) => {
-                    tracing::error!("Failed to analyze {pkg_path_str}: {e}");
-                    None
-                },
-            }
-        })
-        .collect();
-
-    // Build combined available repo libs + all profile repo provides
-    let mut available = external_sofiles;
-    for analysis in &analyses {
-        for soname in &analysis.provides {
-            available.insert(soname.clone());
+    // Fail instead of skipping: a package we could not read is unchecked, and
+    // the libraries it provides would show up as missing for other packages.
+    let (analyses, errors): (Vec<_>, Vec<_>) = pkg_paths.par_iter().partition_map(|pkg_path| {
+        tracing::debug!("Analyzing {}", pkg_path.display());
+        match analyze_package(pkg_path) {
+            Ok(analysis) => Either::Left(analysis),
+            Err(e) => Either::Right(e),
         }
+    });
+    for e in &errors {
+        tracing::error!("{e:#}");
+    }
+    anyhow::ensure!(errors.is_empty(), "Failed to analyze {} of {total} package(s)", errors.len());
+
+    Ok(analyses)
+}
+
+/// Checks `analyses` against `available` plus the sonames the analysed
+/// packages provide themselves.
+fn find_broken_with_provides(
+    analyses: Vec<PackageAnalysis>,
+    mut available: HashSet<String>,
+) -> Vec<BrokenPackage> {
+    for analysis in &analyses {
+        available.extend(analysis.provides.iter().cloned());
     }
     tracing::debug!("Total available .so entries: {}", available.len());
 
-    Ok(find_broken(analyses, &available))
+    find_broken(analyses, &available)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_broken_packages_with(
+        repo_dir: &Path,
+        external_sofiles: HashSet<String>,
+    ) -> Result<Vec<BrokenPackage>> {
+        Ok(find_broken_with_provides(analyze_packages(repo_dir)?, external_sofiles))
+    }
 
     fn build_test_elf(needed: &[&str], soname: Option<&str>) -> Vec<u8> {
         // Build string table: starts with null byte, then each string null-terminated
@@ -509,6 +530,51 @@ mod tests {
         assert_eq!(broken.len(), 1);
         assert_eq!(broken[0].name, "brokenapp");
         assert_eq!(broken[0].missing_libs, vec!["libgone.so.1"]);
+    }
+
+    #[test]
+    fn test_check_broken_packages_fails_on_corrupt_package() {
+        let dir = create_temp_dir();
+        std::fs::write(dir.path().join("bad-1.0-1-x86_64.pkg.tar.zst"), b"not a package")
+            .unwrap();
+
+        let err = check_broken_packages_with(dir.path(), HashSet::new()).unwrap_err();
+        assert!(err.to_string().contains("Failed to analyze 1 of 1"), "{err:#}");
+    }
+
+    #[test]
+    fn test_analyze_package_rejects_malformed_filename() {
+        let dir = create_temp_dir();
+        create_test_package(dir.path(), "foo.pkg.tar.zst", &[]);
+
+        let Err(err) = analyze_package(&dir.path().join("foo.pkg.tar.zst")) else {
+            panic!("malformed filename should be rejected");
+        };
+        assert!(err.to_string().contains("Invalid package filename"), "{err:#}");
+    }
+
+    #[test]
+    fn test_check_broken_packages_missing_dir() {
+        let dir = create_temp_dir();
+        let err = check_broken_packages_with(&dir.path().join("nope"), HashSet::new())
+            .expect_err("missing directory should fail");
+        assert!(err.to_string().contains("Failed to read repository directory"), "{err:#}");
+    }
+
+    #[test]
+    fn test_check_broken_packages_glob_chars_in_dir() {
+        // "repo[1]" must not be treated as a glob matching "repo1"
+        let base = create_temp_dir();
+        let literal = base.path().join("repo[1]");
+        let decoy = base.path().join("repo1");
+        std::fs::create_dir_all(&literal).unwrap();
+        std::fs::create_dir_all(&decoy).unwrap();
+        let app_elf = build_test_elf(&["libgone.so.1"], None);
+        create_test_package(&literal, "app-1.0-1-x86_64.pkg.tar.zst", &[("usr/bin/app", &app_elf)]);
+
+        let broken = check_broken_packages_with(&literal, HashSet::new()).unwrap();
+        assert_eq!(broken.len(), 1);
+        assert_eq!(broken[0].name, "app");
     }
 
     #[test]

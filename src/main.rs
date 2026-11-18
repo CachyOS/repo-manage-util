@@ -27,8 +27,15 @@ fn get_repo_dir_from_profile(profile: &config::Profile) -> &Path {
 async fn main() -> Result<()> {
     let args = Cli::parse();
 
-    // initialize the logger
-    logger::init_logger();
+    // initialize the logger; keep stdout clean when JSON is written there
+    let json_to_stdout =
+        matches!(&args.command, Commands::CheckRebuild(args) if args.json_to_stdout());
+    logger::init_logger(json_to_stdout);
+
+    // check-rebuild needs no PostgreSQL, and no configuration with --repo-dir
+    if let Commands::CheckRebuild(args) = &args.command {
+        return do_check_rebuild(args);
+    }
 
     // load config
     let config_path = config::get_config_path()?;
@@ -105,12 +112,7 @@ async fn main() -> Result<()> {
 
             do_repo_aur(repo_dir, args.order_file.clone(), args.dry_run).await?;
         },
-        Commands::CheckRebuild(args) => {
-            let profile = get_profile_from_config(&args.profile, &config)?;
-            let repo_dir = get_repo_dir_from_profile(profile);
-
-            do_check_rebuild(repo_dir, args.pacman_conf.as_deref())?;
-        },
+        Commands::CheckRebuild(_) => unreachable!("check-rebuild runs before config loading"),
     }
 
     Ok(())
@@ -681,8 +683,35 @@ async fn move_packages_from_repo_to_repo(
     Ok(())
 }
 
-fn do_check_rebuild(repo_dir: &Path, pacman_conf: Option<&Path>) -> Result<()> {
-    let broken = rebuild_check::check_broken_packages(repo_dir, pacman_conf)?;
+fn do_check_rebuild(args: &args::CheckRebuildCli) -> Result<()> {
+    let cfg;
+    let repo_dir = match (&args.profile, &args.repo_dir) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("check-rebuild: --profile and --repo-dir cannot be used together")
+        },
+        (None, None) => anyhow::bail!("check-rebuild requires either --profile or --repo-dir"),
+        (None, Some(repo_dir)) => repo_dir.as_path(),
+        (Some(profile_name), None) => {
+            cfg = config::parse_config_file(&config::get_config_path()?)?;
+            get_repo_dir_from_profile(get_profile_from_config(profile_name, &cfg)?)
+        },
+    };
+
+    let mut broken = rebuild_check::check_broken_packages(repo_dir, args.pacman_conf.as_deref())?;
+    broken.sort_by(|a, b| a.name.cmp(&b.name));
+
+    if let Some(json_out) = &args.json {
+        let json = serde_json::to_string_pretty(&broken)?;
+        if args.json_to_stdout() {
+            println!("{json}");
+        } else {
+            fs::write(json_out, format!("{json}\n"))
+                .with_context(|| format!("Failed to write {}", json_out.display()))?;
+        }
+        tracing::info!("Found {} broken package(s).", broken.len());
+        return Ok(());
+    }
+
     if broken.is_empty() {
         tracing::info!("All packages in {} have satisfied .so dependencies.", repo_dir.display());
         return Ok(());

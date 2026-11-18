@@ -65,11 +65,29 @@ pub struct ProfileAurCli {
 pub struct CheckRebuildCli {
     /// Profile to use from the configuration file
     #[clap(from_global)]
-    pub profile: String,
+    pub profile: Option<String>,
+
+    /// Check packages in this directory instead of a profile's repository
+    /// (no configuration file is needed)
+    #[arg(long, value_name = "DIR")]
+    pub repo_dir: Option<PathBuf>,
 
     /// Path to pacman.conf for resolving .so dependencies (defaults to /etc/pacman.conf)
     #[arg(long, value_name = "PATH")]
     pub pacman_conf: Option<PathBuf>,
+
+    /// Write broken packages as JSON to this file ("-" for stdout).
+    /// Finding broken packages is then reported through the JSON only and
+    /// does not make the command fail.
+    #[arg(long, value_name = "FILE")]
+    pub json: Option<PathBuf>,
+}
+
+impl CheckRebuildCli {
+    #[must_use]
+    pub fn json_to_stdout(&self) -> bool {
+        self.json.as_deref().is_some_and(|path| path.as_os_str() == "-")
+    }
 }
 
 #[derive(Parser, PartialEq, Debug)]

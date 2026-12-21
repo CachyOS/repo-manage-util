@@ -435,8 +435,9 @@ async fn do_repo_checkup(profile: &config::Profile, repo_dir: &Path) -> Result<(
     // 1. handle new packages
 
     // handle new packages which are not present in the DB
-    let brand_new_pkgs = alpm_helper::get_brand_new_packages(&profile.repo)
-        .context("Failed to get brand new pkgs")?;
+    let (brand_new_pkgs, stale_filenames) =
+        alpm_helper::get_repo_changes(&profile.repo, &pkgs_list)
+            .context("Failed to check for new and stale packages")?;
 
     for brand_new_pkg in brand_new_pkgs {
         let pkg_pair = pkg_utils::get_pkg_db_pair_from_path(&brand_new_pkg);
@@ -455,10 +456,6 @@ async fn do_repo_checkup(profile: &config::Profile, repo_dir: &Path) -> Result<(
     }
 
     // 2. handle stale packages
-
-    // we want to get here filenames of stale packages
-    let stale_filenames = alpm_helper::get_stale_filenames(&profile.repo)
-        .context("Failed to get stale pkgs with filename")?;
 
     for stale_filename in stale_filenames {
         let pkg_pair = pkg_utils::get_pkg_db_pair_from_path(&stale_filename);

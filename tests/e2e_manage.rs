@@ -418,22 +418,29 @@ fn is_pkgs_up_to_date_clean_repo() {
 }
 
 #[test]
-fn is_pkgs_up_to_date_detects_new_package() {
+fn is_pkgs_up_to_date_reports_new_and_stale_packages() {
     let repo_dir = TempDir::new().unwrap();
     let db_path = repo_dir.path().join("test.db.tar.zst");
     let config = make_config(db_path.to_str().unwrap(), None);
     let (_home, home_path) = setup_test_env(&config);
 
-    create_test_pkg(repo_dir.path(), "foo", "1.0-1", "x86_64");
+    let old = create_test_pkg(repo_dir.path(), "foo", "1.0-1", "x86_64");
     build_cmd(&home_path).args(["--profile", TEST_PROFILE, "reset"]).assert().success();
 
-    // Add bar file without updating DB — it's "brand new"
+    // New packages are matched by name, but stale entries are matched by filename.
+    fs::remove_file(old).unwrap();
+    create_test_pkg(repo_dir.path(), "foo", "2.0-1", "x86_64");
     create_test_pkg(repo_dir.path(), "bar", "1.0-1", "x86_64");
 
-    build_cmd(&home_path)
+    let result = build_cmd(&home_path)
+        .env("RUST_LOG", "info")
         .args(["--profile", TEST_PROFILE, "is-pkgs-up-to-date"])
         .assert()
         .success();
+    let stdout = String::from_utf8_lossy(&result.get_output().stdout);
+    assert!(stdout.contains("Found brand new package in repo 'test': 'bar-1.0-1'"));
+    assert!(stdout.contains("Found stale package in repo 'test': 'foo-1.0-1'"));
+    assert!(!stdout.contains("foo-2.0-1"));
 }
 
 #[test]

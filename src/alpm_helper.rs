@@ -116,75 +116,72 @@ pub fn get_packages_from_filepaths(
 }
 
 // Finds stale packages (missing from disk) and maps each through the provided projection.
-fn collect_stale_pkgs<F>(repo_db_path: &str, project: F) -> Result<Vec<String>>
+fn collect_stale_pkgs<F>(alpm_handle: &Alpm, repo_db_path: &str, project: F) -> Vec<String>
 where
     F: Fn(&alpm::Package) -> String,
 {
-    // we iterate through DB with alpm crate, and check for each package
-    // if the package file still exist in the repo directory
-    let (alpm_handle, _temp_dir) =
-        init_profile_repo(repo_db_path).context("Failed to init alpm for stale packages")?;
-
-    let repo_dir = Path::new(&repo_db_path).parent().unwrap();
-
-    // iterate through every package in the database using map iter
-    let stale_pkgs: Vec<String> = alpm_handle
+    let repo_dir = Path::new(repo_db_path).parent().unwrap();
+    alpm_handle
         .syncdbs()
         .iter()
         .flat_map(alpm::Db::pkgs)
-        .filter(|x| {
-            // just check if those package exist, if not insert into state pkgs which contains
-            // package names
-            let pkg_filename = x.filename().expect("Invalid package doesn't have filename");
-            let pkg_filepath = format!("{}/{pkg_filename}", repo_dir.to_str().unwrap());
+        .filter(|pkg| {
+            let filename = pkg.filename().expect("Invalid package doesn't have filename");
+            let pkg_filepath = format!("{}/{filename}", repo_dir.to_str().unwrap());
             !Path::new(&pkg_filepath).exists()
         })
         .map(project)
-        .collect();
-
-    Ok(stale_pkgs)
+        .collect()
 }
 
 // Gets names of stale packages from the repo DB
 pub fn get_stale_packages(repo_db_path: &str) -> Result<Vec<String>> {
-    collect_stale_pkgs(repo_db_path, |pkg| pkg.name().to_string())
+    let (handle, _temp_dir) =
+        init_profile_repo(repo_db_path).context("Failed to init alpm for stale packages")?;
+    Ok(collect_stale_pkgs(&handle, repo_db_path, |pkg| pkg.name().to_string()))
 }
 
 // Gets filenames of stale packages from the repo DB
 pub fn get_stale_filenames(repo_db_path: &str) -> Result<Vec<String>> {
-    collect_stale_pkgs(repo_db_path, |pkg| pkg.filename().unwrap().to_string())
+    let (handle, _temp_dir) =
+        init_profile_repo(repo_db_path).context("Failed to init alpm for stale packages")?;
+    Ok(collect_stale_pkgs(&handle, repo_db_path, |pkg| pkg.filename().unwrap().to_string()))
 }
 
-// gets packages which are not yet present in the DB
-pub fn get_brand_new_packages(repo_db_path: &str) -> Result<Vec<String>> {
-    let repo_dir = Path::new(&repo_db_path).parent().unwrap();
-
-    // get all local packages
-    let pkgs_list = glob::glob(&format!("{}/*.pkg.tar.zst", repo_dir.to_str().unwrap()))?
-        .map(|x| x.unwrap().to_str().unwrap().to_owned())
-        .collect::<Vec<_>>();
-
-    // we iterate through DB with alpm crate, and check for each package in the list
-    // if it doesn't, then we found "brand new" package (which doesn't exist yet in DB)
-    let (alpm_handle, _temp_dir) =
-        init_profile_repo(repo_db_path).context("Failed to init alpm for stale packages")?;
-
-    // iterate through all files and check if they exist in the repo
-    let mut new_pkgs: Vec<String> = vec![];
+fn collect_brand_new_packages(alpm_handle: &Alpm, pkgs_list: &[String]) -> Vec<String> {
+    let mut new_pkgs = Vec::new();
     for pkg_filepath in pkgs_list {
-        let pkg_filename = Path::new(&pkg_filepath).file_name().unwrap().to_str().unwrap();
-        let pkg_name = crate::pkg_utils::get_pkgname_from_filename(pkg_filename);
-
-        // iterate through each database
+        let filename = Path::new(pkg_filepath).file_name().unwrap().to_str().unwrap();
+        let name = pkg_utils::get_pkgname_from_filename(filename);
         for db in alpm_handle.syncdbs() {
-            // if package was not found, then we assume its the new package
-            if db.pkg(pkg_name).is_err() {
+            if db.pkg(name).is_err() {
                 new_pkgs.push(pkg_filepath.clone());
             }
         }
     }
+    new_pkgs
+}
 
-    Ok(new_pkgs)
+// Gets packages which are not yet present in the DB
+pub fn get_brand_new_packages(repo_db_path: &str) -> Result<Vec<String>> {
+    let repo_dir = Path::new(repo_db_path).parent().unwrap();
+    let pkgs_list = pkg_utils::find_packages_in_dir(repo_dir)?;
+    let (handle, _temp_dir) =
+        init_profile_repo(repo_db_path).context("Failed to init alpm for new packages")?;
+    Ok(collect_brand_new_packages(&handle, &pkgs_list))
+}
+
+/// Check local package paths and stale DB filenames against the same repository snapshot.
+pub fn get_repo_changes(
+    repo_db_path: &str,
+    pkgs_list: &[String],
+) -> Result<(Vec<String>, Vec<String>)> {
+    let (handle, _temp_dir) =
+        init_profile_repo(repo_db_path).context("Failed to init alpm for repo checkup")?;
+    let new_pkgs = collect_brand_new_packages(&handle, pkgs_list);
+    let stale_filenames =
+        collect_stale_pkgs(&handle, repo_db_path, |pkg| pkg.filename().unwrap().to_string());
+    Ok((new_pkgs, stale_filenames))
 }
 
 // Checks the reference repository for newer package versions and returns a list of package
